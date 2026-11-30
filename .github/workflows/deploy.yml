@@ -1,0 +1,64 @@
+name: Deploy SQL Server
+
+on:
+  push:
+    branches: [ main ]
+  workflow_dispatch:
+
+env:
+  ACCEPT_EULA: Y
+  MSSQL_PID: Developer
+  SA_PASSWORD: ${{ secrets.MSSQL_SA_PASSWORD }}
+
+jobs:
+  deploy:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout del repositorio
+        uses: actions/checkout@v4
+
+      - name: Verificar que exista el secret
+        run: |
+          if [ -z "$SA_PASSWORD" ]; then
+            echo "::error::Falta el secret MSSQL_SA_PASSWORD"
+            exit 1
+          fi
+
+      - name: Iniciar SQL Server en Docker
+        run: |
+          docker run -d --name mssql \
+            -e ACCEPT_EULA="$ACCEPT_EULA" \
+            -e MSSQL_PID="$MSSQL_PID" \
+            -e MSSQL_SA_PASSWORD="$SA_PASSWORD" \
+            -p 1433:1433 \
+            -v "$GITHUB_WORKSPACE/sql:/sql:ro" \
+            mcr.microsoft.com/mssql/server:2022-latest
+
+      - name: Esperar a que SQL Server acepte conexiones
+        run: |
+          for i in $(seq 1 30); do
+            if docker exec mssql /opt/mssql-tools18/bin/sqlcmd \
+                 -S localhost -U sa -P "$SA_PASSWORD" -C -Q "SELECT 1" > /dev/null 2>&1; then
+              echo "SQL Server listo"; exit 0
+            fi
+            echo "Esperando... intento $i"; sleep 5
+          done
+          docker logs mssql; exit 1
+
+      - name: Ejecutar scripts SQL
+        run: |
+          for f in create_database create_tables create_procedure create_trigger test_data; do
+            echo "::group::$f.sql"
+            docker exec mssql /opt/mssql-tools18/bin/sqlcmd \
+              -S localhost -U sa -P "$SA_PASSWORD" -C -b -f 65001 \
+              -i "/sql/$f.sql"
+            echo "::endgroup::"
+          done
+
+      - name: Mostrar logs si algo falló
+        if: failure()
+        run: docker logs mssql
+
+      - name: Detener contenedor
+        if: always()
+        run: docker rm -f mssql || true
